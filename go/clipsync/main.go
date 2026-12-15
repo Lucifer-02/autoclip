@@ -149,6 +149,28 @@ func defaultBackends() ioBackends {
 	}
 }
 
+type fileMeta struct {
+	mtime time.Time
+	size  int64
+	ino   uint64 // inode on Unix (0 elsewhere); catches same-mtime/same-size atomic replaces
+}
+
+func metaFromInfo(info os.FileInfo) fileMeta {
+	return fileMeta{
+		mtime: info.ModTime(),
+		size:  info.Size(),
+		ino:   fileInode(info),
+	}
+}
+
+func (m fileMeta) isZero() bool {
+	return m.mtime.IsZero()
+}
+
+func (m fileMeta) equal(other fileMeta) bool {
+	return m.mtime.Equal(other.mtime) && m.size == other.size && m.ino == other.ino
+}
+
 // ClipboardSync bridges clipboard and file while preserving exact bytes verbatim.
 type ClipboardSync struct {
 	filePath                string
@@ -164,19 +186,19 @@ type ClipboardSync struct {
 	clipReady         bool
 	lastClip          string
 	oversizedClipHash [sha256.Size]byte
-	lastMtime         time.Time
+	lastFileMeta      fileMeta
 	lastFileContent   string
 
 	// Pending payloads waiting for the next state step.
 	pendingClip        string
 	pendingFileContent string
-	pendingMtime       time.Time
+	pendingMeta        fileMeta
 
 	// Log/scan deduplication state.
-	lastDirMtime      time.Time
-	lastConflicts     []string
-	lastEmptyMtime    time.Time
-	lastCopyFailMtime time.Time // file mtime whose clipboard copy last failed
+	lastDirMtime     time.Time
+	lastConflicts    []string
+	lastEmptyMeta    fileMeta
+	lastCopyFailMeta fileMeta // file version whose clipboard copy last failed
 }
 
 func NewClipboardSync(path string, enableNotifications, hideNotificationContent bool) (*ClipboardSync, error) {
@@ -210,9 +232,9 @@ func newClipboardSync(path string, enableNotifications, hideNotificationContent 
 	if clip, ok := c.safePaste(); ok {
 		c.initClip(clip)
 	}
-	if mtime, exists := c.getMtime(); exists {
+	if meta, exists := c.getFileMeta(); exists {
 		if content, readOK, skipReason := c.safeRead(); readOK {
-			c.lastMtime = mtime
+			c.lastFileMeta = meta
 			if skipReason == "" {
 				c.lastFileContent = content
 			}
@@ -278,12 +300,12 @@ func (c *ClipboardSync) showNotification(title, message string) {
 	}
 }
 
-func (c *ClipboardSync) getMtime() (time.Time, bool) {
+func (c *ClipboardSync) getFileMeta() (fileMeta, bool) {
 	info, err := os.Stat(c.filePath)
 	if err != nil {
-		return time.Time{}, false
+		return fileMeta{}, false
 	}
-	return info.ModTime(), true
+	return metaFromInfo(info), true
 }
 
 func (c *ClipboardSync) safePaste() (string, bool) {
@@ -344,11 +366,11 @@ func (c *ClipboardSync) safeRead() (content string, ok bool, skipReason string) 
 }
 
 // atomicWrite writes exact bytes via a unique 0600 temp file + atomic rename
-// and returns the temp file's mtime captured right before rename.
-func (c *ClipboardSync) atomicWrite(content string) (time.Time, error) {
+// and returns the temp file's metadata captured right before rename.
+func (c *ClipboardSync) atomicWrite(content string) (fileMeta, error) {
 	f, err := os.CreateTemp(c.dir, "."+c.fileName+".*.tmp")
 	if err != nil {
-		return time.Time{}, err
+		return fileMeta{}, err
 	}
 	tmp := f.Name()
 	cleanup := true
@@ -360,27 +382,27 @@ func (c *ClipboardSync) atomicWrite(content string) (time.Time, error) {
 
 	if _, err := f.WriteString(content); err != nil {
 		_ = f.Close()
-		return time.Time{}, err
+		return fileMeta{}, err
 	}
 	if err := f.Close(); err != nil {
-		return time.Time{}, err
+		return fileMeta{}, err
 	}
 	info, err := os.Stat(tmp)
 	if err != nil {
-		return time.Time{}, err
+		return fileMeta{}, err
 	}
 
 	var renameErr error
 	for attempt := 0; attempt < ioRetries; attempt++ {
 		if renameErr = os.Rename(tmp, c.filePath); renameErr == nil {
 			cleanup = false
-			return info.ModTime(), nil
+			return metaFromInfo(info), nil
 		}
 		if attempt < ioRetries-1 {
 			time.Sleep(retryDelay)
 		}
 	}
-	return time.Time{}, renameErr
+	return fileMeta{}, renameErr
 }
 
 func (c *ClipboardSync) checkConflicts() {
@@ -481,7 +503,7 @@ func (c *ClipboardSync) checkClipboard() State {
 }
 
 func (c *ClipboardSync) checkFile() State {
-	currentMtime, exists := c.getMtime()
+	currentMeta, exists := c.getFileMeta()
 	if !exists {
 		slog.Debug("File vanished (syncing?), waiting", "file", c.filePath)
 		return Waiting
@@ -489,7 +511,7 @@ func (c *ClipboardSync) checkFile() State {
 
 	c.checkConflicts()
 
-	if !c.lastMtime.IsZero() && currentMtime.Equal(c.lastMtime) {
+	if !c.lastFileMeta.isZero() && currentMeta.equal(c.lastFileMeta) {
 		return Waiting
 	}
 
@@ -498,28 +520,28 @@ func (c *ClipboardSync) checkFile() State {
 		return Waiting
 	}
 	if skipReason != "" {
-		// Consume this file version: warn once, re-read only when the mtime changes.
+		// Consume this file version: warn once, re-read only when metadata changes.
 		slog.Warn(skipReason, "file", c.filePath, "limit", maxContentBytes)
-		c.lastMtime = currentMtime
+		c.lastFileMeta = currentMeta
 		return Waiting
 	}
 	if content == "" {
-		if !currentMtime.Equal(c.lastEmptyMtime) {
+		if !currentMeta.equal(c.lastEmptyMeta) {
 			slog.Debug("File is empty (cloud sync lock?), waiting", "file", c.filePath)
-			c.lastEmptyMtime = currentMtime
+			c.lastEmptyMeta = currentMeta
 		}
 		return Waiting
 	}
-	c.lastEmptyMtime = time.Time{}
+	c.lastEmptyMeta = fileMeta{}
 
 	if content != c.lastFileContent {
 		c.pendingFileContent = content
-		c.pendingMtime = currentMtime
+		c.pendingMeta = currentMeta
 		return CopyingFileToClip
 	}
 
-	c.lastMtime = currentMtime
-	slog.Debug("File mtime changed but content unchanged", "file", c.filePath)
+	c.lastFileMeta = currentMeta
+	slog.Debug("File metadata changed but content unchanged", "file", c.filePath)
 	return Waiting
 }
 
@@ -531,42 +553,42 @@ func (c *ClipboardSync) writeClipToFile() State {
 	}
 
 	slog.Info("Clipboard -> File", "chars", utf8.RuneCountInString(content))
-	writtenMtime, err := c.atomicWrite(content)
+	writtenMeta, err := c.atomicWrite(content)
 	if err != nil {
 		slog.Error("Write failed", "err", err)
 		return Waiting
 	}
 	c.lastClip = content
 	c.lastFileContent = content
-	c.lastMtime = writtenMtime
+	c.lastFileMeta = writtenMeta
 	return Waiting
 }
 
 func (c *ClipboardSync) copyFileToClip() State {
 	content := c.pendingFileContent
-	mtime := c.pendingMtime
+	meta := c.pendingMeta
 	c.pendingFileContent = ""
-	c.pendingMtime = time.Time{}
+	c.pendingMeta = fileMeta{}
 	if content == "" {
 		return Waiting
 	}
 
 	if err := c.safeCopy(content); err != nil {
 		// Caches stay untouched so the next poll retries; log loudly only once per file version.
-		if !mtime.Equal(c.lastCopyFailMtime) {
+		if !meta.equal(c.lastCopyFailMeta) {
 			slog.Error("Copy failed, will keep retrying", "err", err)
-			c.lastCopyFailMtime = mtime
+			c.lastCopyFailMeta = meta
 		} else {
 			slog.Debug("Copy failed again", "err", err)
 		}
 		return Waiting
 	}
 	slog.Info("File -> Clipboard", "chars", utf8.RuneCountInString(content))
-	c.lastCopyFailMtime = time.Time{}
+	c.lastCopyFailMeta = fileMeta{}
 	c.lastClip = content
 	c.clipReady = true
 	c.lastFileContent = content
-	c.lastMtime = mtime
+	c.lastFileMeta = meta
 	c.oversizedClipHash = [sha256.Size]byte{}
 
 	msg := compactMessage(content, 64)

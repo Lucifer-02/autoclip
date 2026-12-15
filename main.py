@@ -130,30 +130,30 @@ class ClipboardSync:
         self._clip_ready = False
         self._oversized_clip_hash: bytes | None = None
 
-        self.last_mtime: float | None = None
+        self.last_file_meta: tuple[int, int, int] | None = None
         self.last_file_content = ""
 
         # Pending payloads waiting for the next state step.
         self._pending_clip = ""
         self._pending_file_content = ""
-        self._pending_mtime: float | None = None
+        self._pending_meta: tuple[int, int, int] | None = None
 
         # Log/scan deduplication state.
         self._last_dir_mtime: float | None = None
         self._last_conflicts: tuple[str, ...] = ()
-        self._last_empty_mtime: float | None = None
-        self._last_copy_fail_mtime: float | None = None
+        self._last_empty_meta: tuple[int, int, int] | None = None
+        self._last_copy_fail_meta: tuple[int, int, int] | None = None
 
         # Seed initial state without modifying either clipboard or file.
         clip, clip_ok = self._safe_paste()
         if clip_ok:
             self._init_clip(clip)
 
-        mtime, exists = self._get_mtime()
+        meta, exists = self._get_file_meta()
         if exists:
             content, read_ok, skip_reason = self._safe_read()
             if read_ok:
-                self.last_mtime = mtime
+                self.last_file_meta = meta
                 if skip_reason is None:
                     self.last_file_content = content
 
@@ -204,11 +204,12 @@ class ClipboardSync:
         except queue.Full:
             pass
 
-    def _get_mtime(self) -> tuple[float, bool]:
+    def _get_file_meta(self) -> tuple[tuple[int, int, int] | None, bool]:
         try:
-            return self.file_path.stat().st_mtime, True
+            st = self.file_path.stat()
+            return (st.st_mtime_ns, st.st_size, st.st_ino), True
         except OSError:
-            return 0.0, False
+            return None, False
 
     def _safe_paste(self) -> tuple[str, bool]:
         for attempt in range(IO_RETRIES):
@@ -258,7 +259,7 @@ class ClipboardSync:
         except UnicodeDecodeError:
             return "", True, "is not valid UTF-8"
 
-    def _atomic_write(self, content: str) -> float:
+    def _atomic_write(self, content: str) -> tuple[int, int, int]:
         """Write exact UTF-8 bytes via a unique 0600 temp file + atomic rename."""
         data = content.encode("utf-8")
         fd, tmp_name = tempfile.mkstemp(
@@ -276,7 +277,8 @@ class ClipboardSync:
             with f:
                 f.write(data)
 
-            written_mtime = tmp_path.stat().st_mtime
+            st = tmp_path.stat()
+            written_meta = (st.st_mtime_ns, st.st_size, st.st_ino)
             for attempt in range(IO_RETRIES):
                 try:
                     os.replace(tmp_path, self.file_path)
@@ -286,7 +288,7 @@ class ClipboardSync:
                         time.sleep(RETRY_DELAY)
                         continue
                     raise
-            return written_mtime
+            return written_meta
         except BaseException:
             try:
                 tmp_path.unlink(missing_ok=True)
@@ -385,14 +387,14 @@ class ClipboardSync:
         return State.WRITING_CLIP_TO_FILE
 
     def _check_file(self) -> State:
-        current_mtime, exists = self._get_mtime()
-        if not exists:
+        current_meta, exists = self._get_file_meta()
+        if not exists or current_meta is None:
             logger.debug("File %s vanished (syncing?), waiting...", self.file_path)
             return State.WAITING
 
         self._check_conflicts()
 
-        if current_mtime == self.last_mtime:
+        if current_meta == self.last_file_meta:
             return State.WAITING
 
         content, read_ok, skip_reason = self._safe_read()
@@ -400,30 +402,32 @@ class ClipboardSync:
             return State.WAITING
 
         if skip_reason is not None:
-            # Consume this file version: warn once, re-read only when the mtime changes.
+            # Consume this file version: warn once, re-read only when metadata changes.
             logger.warning(
                 "File %s %s, skipping clipboard copy.", self.file_path, skip_reason
             )
-            self.last_mtime = current_mtime
+            self.last_file_meta = current_meta
             return State.WAITING
 
         if not content:
-            if current_mtime != self._last_empty_mtime:
+            if current_meta != self._last_empty_meta:
                 logger.debug(
                     "File %s is empty (cloud sync lock?), waiting...", self.file_path
                 )
-                self._last_empty_mtime = current_mtime
+                self._last_empty_meta = current_meta
             return State.WAITING
 
-        self._last_empty_mtime = None
+        self._last_empty_meta = None
 
         if content != self.last_file_content:
             self._pending_file_content = content
-            self._pending_mtime = current_mtime
+            self._pending_meta = current_meta
             return State.COPYING_FILE_TO_CLIP
 
-        self.last_mtime = current_mtime
-        logger.debug("File %s mtime changed but content is unchanged.", self.file_path)
+        self.last_file_meta = current_meta
+        logger.debug(
+            "File %s metadata changed but content is unchanged.", self.file_path
+        )
         return State.WAITING
 
     def _write_clip_to_file(self) -> State:
@@ -434,38 +438,38 @@ class ClipboardSync:
 
         logger.info("Clipboard -> File (%d chars)", len(content))
         try:
-            written_mtime = self._atomic_write(content)
+            written_meta = self._atomic_write(content)
             self.last_clip = content
             self.last_file_content = content
-            self.last_mtime = written_mtime
+            self.last_file_meta = written_meta
         except OSError as e:
             logger.error("Write failed: %s", e)
         return State.WAITING
 
     def _copy_file_to_clip(self) -> State:
         content = self._pending_file_content
-        mtime = self._pending_mtime
+        meta = self._pending_meta
         self._pending_file_content = ""
-        self._pending_mtime = None
+        self._pending_meta = None
         if not content:
             return State.WAITING
 
         error = self._safe_copy(content)
         if error is not None:
             # Caches stay untouched so the next poll retries; log loudly once per file version.
-            if mtime != self._last_copy_fail_mtime:
+            if meta != self._last_copy_fail_meta:
                 logger.error("Copy failed, will keep retrying: %s", error)
-                self._last_copy_fail_mtime = mtime
+                self._last_copy_fail_meta = meta
             else:
                 logger.debug("Copy failed again: %s", error)
             return State.WAITING
 
         logger.info("File -> Clipboard (%d chars)", len(content))
-        self._last_copy_fail_mtime = None
+        self._last_copy_fail_meta = None
         self.last_clip = content
         self._clip_ready = True
         self.last_file_content = content
-        self.last_mtime = mtime
+        self.last_file_meta = meta
         self._oversized_clip_hash = None
 
         notify_msg = (

@@ -161,8 +161,8 @@ func TestTransientCopyErrorRetriesNextCycle(t *testing.T) {
 		t.Fatalf("expected CopyingFileToClip, got %v", state)
 	}
 	s.Transition(state)
-	if !s.lastCopyFailMtime.Equal(mtime) {
-		t.Fatalf("expected failed mtime remembered for log dedup, got %v", s.lastCopyFailMtime)
+	if !s.lastCopyFailMeta.mtime.Equal(mtime) {
+		t.Fatalf("expected failed mtime remembered for log dedup, got %v", s.lastCopyFailMeta)
 	}
 
 	clip.writeErr = nil
@@ -174,8 +174,8 @@ func TestTransientCopyErrorRetriesNextCycle(t *testing.T) {
 	if clip.text != "  from-remote\r\nline2  " {
 		t.Fatalf("expected verbatim clipboard after retry, got %q", clip.text)
 	}
-	if !s.lastCopyFailMtime.IsZero() {
-		t.Fatalf("expected recovery to clear failure state, got %v", s.lastCopyFailMtime)
+	if !s.lastCopyFailMeta.isZero() {
+		t.Fatalf("expected recovery to clear failure state, got %v", s.lastCopyFailMeta)
 	}
 }
 
@@ -289,8 +289,8 @@ func TestInvalidUTF8FileSkippedUntilMtimeChanges(t *testing.T) {
 	if clip.writes != 0 || clip.text != "ok" {
 		t.Fatalf("clipboard must not receive invalid UTF-8, got %q", clip.text)
 	}
-	if !s.lastMtime.Equal(bad) {
-		t.Fatalf("expected invalid file version consumed, got %v", s.lastMtime)
+	if !s.lastFileMeta.mtime.Equal(bad) {
+		t.Fatalf("expected invalid file version consumed, got %v", s.lastFileMeta)
 	}
 
 	// A later valid write (new mtime) is picked up again.
@@ -335,5 +335,67 @@ func TestInvalidUTF8ClipboardSkipped(t *testing.T) {
 	clip.text = "good"
 	if state := s.Transition(Waiting); state != WritingClipToFile {
 		t.Fatalf("expected valid clipboard written, got %v", state)
+	}
+}
+
+func TestSameMtimeDifferentSizeDetected(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "sync_clipboard.txt")
+	if err := os.WriteFile(file, []byte("v1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	clip := &fakeClipboard{text: "v1"}
+	s := newTestSync(t, file, clip)
+	origMtime := s.lastFileMeta.mtime
+
+	// Overwrite in-place with a different size while preserving exact mtime.
+	if err := os.WriteFile(file, []byte("version-two"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(file, origMtime, origMtime); err != nil {
+		t.Fatal(err)
+	}
+
+	state := s.Transition(Waiting)
+	if state != CopyingFileToClip {
+		t.Fatalf("expected same-mtime different-size update detected, got %v", state)
+	}
+	s.Transition(state)
+	if clip.text != "version-two" {
+		t.Fatalf("expected clipboard updated, got %q", clip.text)
+	}
+}
+
+func TestSameMtimeSameSizeAtomicReplaceDetected(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "sync_clipboard.txt")
+	if err := os.WriteFile(file, []byte("v1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	clip := &fakeClipboard{text: "v1"}
+	s := newTestSync(t, file, clip)
+	origMtime := s.lastFileMeta.mtime
+
+	// Atomically replace with identical size AND identical mtime (new inode on Unix).
+	tmp := filepath.Join(dir, ".tmp_replace")
+	if err := os.WriteFile(tmp, []byte("v2"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(tmp, origMtime, origMtime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, file); err != nil {
+		t.Fatal(err)
+	}
+
+	state := s.Transition(Waiting)
+	if state != CopyingFileToClip {
+		t.Fatalf("expected same-mtime same-size atomic replace detected, got %v", state)
+	}
+	s.Transition(state)
+	if clip.text != "v2" {
+		t.Fatalf("expected clipboard updated to v2, got %q", clip.text)
 	}
 }
