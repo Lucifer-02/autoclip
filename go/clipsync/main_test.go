@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"errors"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -40,6 +42,32 @@ func (f *fakeClipboard) write(s string) error {
 }
 
 func noopNotify(title, message string, icon any) error { return nil }
+
+// captureLogs redirects slog to a buffer (debug level) for the rest of the test.
+func captureLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return &buf
+}
+
+// fakeClock is a manually advanced clock for failureTracker timing.
+type fakeClock struct{ t time.Time }
+
+func (c *fakeClock) now() time.Time          { return c.t }
+func (c *fakeClock) advance(d time.Duration) { c.t = c.t.Add(d) }
+
+func countLines(buf *bytes.Buffer, substr string) int {
+	n := 0
+	for _, line := range strings.Split(buf.String(), "\n") {
+		if strings.Contains(line, substr) {
+			n++
+		}
+	}
+	return n
+}
 
 // bumpMtime moves file's mtime d into the future so the next poll sees a new version.
 func bumpMtime(t *testing.T, file string, d time.Duration) time.Time {
@@ -153,7 +181,7 @@ func TestTransientCopyErrorRetriesNextCycle(t *testing.T) {
 	if err := os.WriteFile(file, []byte("  from-remote\r\nline2  "), 0600); err != nil {
 		t.Fatal(err)
 	}
-	mtime := bumpMtime(t, file, 2*time.Second)
+	bumpMtime(t, file, 2*time.Second)
 
 	clip.writeErr = errors.New("clipboard locked")
 	state := s.Transition(Waiting)
@@ -161,8 +189,8 @@ func TestTransientCopyErrorRetriesNextCycle(t *testing.T) {
 		t.Fatalf("expected CopyingFileToClip, got %v", state)
 	}
 	s.Transition(state)
-	if !s.lastCopyFailMeta.mtime.Equal(mtime) {
-		t.Fatalf("expected failed mtime remembered for log dedup, got %v", s.lastCopyFailMeta)
+	if s.clipWriteFail.since.IsZero() {
+		t.Fatal("expected failure streak to start")
 	}
 
 	clip.writeErr = nil
@@ -174,8 +202,8 @@ func TestTransientCopyErrorRetriesNextCycle(t *testing.T) {
 	if clip.text != "  from-remote\r\nline2  " {
 		t.Fatalf("expected verbatim clipboard after retry, got %q", clip.text)
 	}
-	if !s.lastCopyFailMeta.isZero() {
-		t.Fatalf("expected recovery to clear failure state, got %v", s.lastCopyFailMeta)
+	if !s.clipWriteFail.since.IsZero() {
+		t.Fatal("expected recovery to clear failure streak")
 	}
 }
 
@@ -265,6 +293,48 @@ func TestConflictCheckHandlesGlobMetacharacters(t *testing.T) {
 	s.checkConflicts()
 	if len(s.lastConflicts) != 1 || s.lastConflicts[0] != "clip[0].txt.conflict1" {
 		t.Fatalf("expected conflict detected despite glob chars, got %v", s.lastConflicts)
+	}
+}
+
+func TestIsConflictName(t *testing.T) {
+	cases := []struct {
+		file, name string
+		want       bool
+	}{
+		{"sync_clipboard.txt", "sync_clipboard.txt.conflict1", true},     // rclone
+		{"sync_clipboard.txt", "sync_clipboard-DESKTOP-ABC.txt", true},   // OneDrive
+		{"sync_clipboard.txt", "sync_clipboard-DESKTOP-ABC-2.txt", true}, // OneDrive, repeated
+		{"sync_clipboard.txt", "sync_clipboard.txt", false},
+		{"sync_clipboard.txt", ".sync_clipboard.txt.abc123.tmp", false}, // our temp file
+		{"sync_clipboard.txt", "sync_clipboard_old.txt", false},
+		{"sync_clipboard.txt", "sync_clipboard-DESKTOP-ABC.md", false},
+		{"sync_clipboard.txt", "other.txt", false},
+		{"clip", "clip-PC", true},
+		{".clip", ".clip-PC", true},
+		{".clip", "-PC", false},
+		{"sync_clipboard.txt", "sync_clipboard.txt.2080f120.partial", false}, // rclone download in flight
+	}
+	for _, tc := range cases {
+		if got := isConflictName(tc.file, tc.name); got != tc.want {
+			t.Errorf("isConflictName(%q, %q) = %v, want %v", tc.file, tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestOneDriveConflictFileDetected(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "sync_clipboard.txt")
+	if err := os.WriteFile(file, []byte("ok"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sync_clipboard-DESKTOP-ABC.txt"), []byte("dup"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	s := newTestSync(t, file, &fakeClipboard{text: "ok"})
+	s.checkConflicts()
+	if len(s.lastConflicts) != 1 || s.lastConflicts[0] != "sync_clipboard-DESKTOP-ABC.txt" {
+		t.Fatalf("expected OneDrive conflict detected, got %v", s.lastConflicts)
 	}
 }
 
@@ -397,5 +467,193 @@ func TestSameMtimeSameSizeAtomicReplaceDetected(t *testing.T) {
 	s.Transition(state)
 	if clip.text != "v2" {
 		t.Fatalf("expected clipboard updated to v2, got %q", clip.text)
+	}
+}
+
+func TestFailureTrackerReportsOnceAfterGraceAndRecovery(t *testing.T) {
+	logs := captureLogs(t)
+	clock := &fakeClock{t: time.Unix(1000, 0)}
+	f := failureTracker{what: "Thing"}
+	boom := errors.New("boom")
+
+	f.fail(clock.now(), boom)
+	clock.advance(failureGrace - time.Second)
+	f.fail(clock.now(), boom)
+	if f.reported || countLines(logs, "level=ERROR") != 0 {
+		t.Fatalf("transient failure must not be reported as Error:\n%s", logs)
+	}
+
+	clock.advance(time.Second)
+	f.fail(clock.now(), boom)
+	clock.advance(time.Minute)
+	f.fail(clock.now(), boom)
+	if got := countLines(logs, `level=ERROR msg="Thing failing"`); got != 1 {
+		t.Fatalf("expected exactly one Error for a persistent failure, got %d:\n%s", got, logs)
+	}
+
+	f.ok(clock.now())
+	f.ok(clock.now())
+	if got := countLines(logs, `msg="Thing recovered"`); got != 1 {
+		t.Fatalf("expected exactly one recovery Info, got %d:\n%s", got, logs)
+	}
+
+	// A short blip after recovery stays quiet again.
+	f.fail(clock.now(), boom)
+	f.ok(clock.now())
+	if countLines(logs, "level=ERROR") != 1 || countLines(logs, "recovered") != 1 {
+		t.Fatalf("blip after recovery must stay at Debug:\n%s", logs)
+	}
+}
+
+func TestPersistentClipboardReadFailureReported(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "sync_clipboard.txt")
+	if err := os.WriteFile(file, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	clip := &fakeClipboard{readErr: errors.New("no clipboard utilities available")}
+	s := newTestSync(t, file, clip)
+	logs := captureLogs(t)
+	clock := &fakeClock{t: time.Now()} // after init, so streaks started there stay in the past
+	s.now = clock.now
+
+	for range 12 {
+		s.Transition(Waiting)
+		clock.advance(500 * time.Millisecond)
+	}
+	if got := countLines(logs, `msg="Clipboard read failing"`); got != 1 {
+		t.Fatalf("expected one Error for a clipboard that never works, got %d:\n%s", got, logs)
+	}
+	if !strings.Contains(logs.String(), "no clipboard utilities available") {
+		t.Fatalf("expected the underlying cause in the log:\n%s", logs)
+	}
+}
+
+func TestMissingFileReportedAfterGrace(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "sync_clipboard.txt")
+	if err := os.WriteFile(file, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := newTestSync(t, file, &fakeClipboard{text: "x"})
+	logs := captureLogs(t)
+	clock := &fakeClock{t: time.Now()} // after init, so streaks started there stay in the past
+	s.now = clock.now
+
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	s.Transition(Waiting)
+	if countLines(logs, "level=ERROR") != 0 {
+		t.Fatalf("a briefly missing file (cloud-sync swap) must not be an Error:\n%s", logs)
+	}
+	clock.advance(failureGrace)
+	s.Transition(Waiting)
+	if got := countLines(logs, `msg="File read failing"`); got != 1 {
+		t.Fatalf("expected Error once the file stays missing, got %d:\n%s", got, logs)
+	}
+
+	if err := os.WriteFile(file, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s.Transition(Waiting)
+	if got := countLines(logs, `msg="File read recovered"`); got != 1 {
+		t.Fatalf("expected recovery Info, got %d:\n%s", got, logs)
+	}
+}
+
+func TestPersistentWriteFailureLoggedOnceAndRetried(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	dir := t.TempDir()
+	file := filepath.Join(dir, "sync_clipboard.txt")
+	if err := os.WriteFile(file, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	clip := &fakeClipboard{text: "old"}
+	s := newTestSync(t, file, clip)
+	logs := captureLogs(t)
+	clock := &fakeClock{t: time.Now()} // after init, so streaks started there stay in the past
+	s.now = clock.now
+
+	if err := os.Chmod(dir, 0500); err != nil { // temp file creation fails
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0700) })
+
+	clip.text = "new"
+	for range 20 {
+		if state := s.Transition(Waiting); state != Waiting {
+			s.Transition(state)
+		}
+		clock.advance(500 * time.Millisecond)
+	}
+	if got := countLines(logs, "level=ERROR"); got != 1 {
+		t.Fatalf("expected one Error for a persistent write failure, got %d:\n%s", got, logs)
+	}
+	if countLines(logs, `msg="Clipboard -> File"`) != 0 {
+		t.Fatalf("success message must not be logged for failed writes:\n%s", logs)
+	}
+
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if state := s.Transition(Waiting); state == WritingClipToFile {
+		s.Transition(state)
+	}
+	data, _ := os.ReadFile(file)
+	if string(data) != "new" {
+		t.Fatalf("expected retry to succeed after recovery, got %q", data)
+	}
+	if countLines(logs, `msg="File write recovered"`) != 1 {
+		t.Fatalf("expected recovery Info:\n%s", logs)
+	}
+}
+
+func TestSimultaneousChangeWarnsAboutOverwrite(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "sync_clipboard.txt")
+	if err := os.WriteFile(file, []byte("base"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	clip := &fakeClipboard{text: "base"}
+	s := newTestSync(t, file, clip)
+	logs := captureLogs(t)
+
+	// Remote edit and local copy land in the same poll.
+	if err := os.WriteFile(file, []byte("remote edit"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	bumpMtime(t, file, 2*time.Second)
+	clip.text = "local copy"
+
+	state := s.Transition(Waiting)
+	if state != WritingClipToFile {
+		t.Fatalf("expected clipboard to win the poll, got %v", state)
+	}
+	s.Transition(state)
+	if got := countLines(logs, "remote content overwritten"); got != 1 {
+		t.Fatalf("expected overwrite warning, got %d:\n%s", got, logs)
+	}
+}
+
+func TestMetadataOnlyChangeDoesNotWarnAboutOverwrite(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "sync_clipboard.txt")
+	if err := os.WriteFile(file, []byte("base"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	clip := &fakeClipboard{text: "base"}
+	s := newTestSync(t, file, clip)
+	logs := captureLogs(t)
+
+	bumpMtime(t, file, 2*time.Second) // e.g. sync client touched mtime, content unchanged
+	clip.text = "local copy"
+	if state := s.Transition(Waiting); state == WritingClipToFile {
+		s.Transition(state)
+	}
+	if countLines(logs, "overwritten") != 0 {
+		t.Fatalf("metadata-only change must not warn:\n%s", logs)
 	}
 }

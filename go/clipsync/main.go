@@ -21,7 +21,7 @@ import (
 	"github.com/gen2brain/beeep"
 )
 
-const Version = "0.6.1"
+const Version = "0.6.2"
 
 const (
 	maxContentBytes = 5 * 1024 * 1024 // 5 MiB
@@ -30,6 +30,9 @@ const (
 	defaultInterval = 0.5
 	ioRetries       = 3
 	retryDelay      = 50 * time.Millisecond
+	// A failure must persist this long before it is reported as an Error, so routine
+	// clipboard locks and cloud-sync file swaps stay at Debug level.
+	failureGrace = 5 * time.Second
 )
 
 // ------------------------------------------------------------------
@@ -171,6 +174,36 @@ func (m fileMeta) equal(other fileMeta) bool {
 	return m.mtime.Equal(other.mtime) && m.size == other.size && m.ino == other.ino
 }
 
+// failureTracker turns a per-poll stream of failures into one Error when a failure
+// persists past failureGrace and one Info when it recovers; transient blips stay at Debug.
+type failureTracker struct {
+	what     string
+	since    time.Time // start of the current failure streak; zero while healthy
+	reported bool
+}
+
+func (f *failureTracker) fail(now time.Time, err error) {
+	if f.since.IsZero() {
+		f.since = now
+	}
+	switch d := now.Sub(f.since); {
+	case f.reported:
+		slog.Debug(f.what+" still failing", "err", err)
+	case d >= failureGrace:
+		slog.Error(f.what+" failing", "for", d.Round(time.Second), "err", err)
+		f.reported = true
+	default:
+		slog.Debug(f.what+" failed", "err", err)
+	}
+}
+
+func (f *failureTracker) ok(now time.Time) {
+	if f.reported {
+		slog.Info(f.what+" recovered", "after", now.Sub(f.since).Round(time.Second))
+	}
+	f.since, f.reported = time.Time{}, false
+}
+
 // ClipboardSync bridges clipboard and file while preserving exact bytes verbatim.
 type ClipboardSync struct {
 	filePath                string
@@ -181,6 +214,7 @@ type ClipboardSync struct {
 
 	io       ioBackends
 	notifyCh chan notifyPayload
+	now      func() time.Time
 
 	// Sync caches (updated only after reads/writes succeed).
 	clipReady         bool
@@ -195,10 +229,15 @@ type ClipboardSync struct {
 	pendingMeta        fileMeta
 
 	// Log/scan deduplication state.
-	lastDirMtime     time.Time
-	lastConflicts    []string
-	lastEmptyMeta    fileMeta
-	lastCopyFailMeta fileMeta // file version whose clipboard copy last failed
+	lastDirMtime  time.Time
+	lastConflicts []string
+	lastEmptyMeta fileMeta
+
+	// Persistent-failure reporting (one Error per streak, one Info on recovery).
+	clipReadFail  failureTracker
+	clipWriteFail failureTracker
+	fileReadFail  failureTracker
+	fileWriteFail failureTracker
 }
 
 func NewClipboardSync(path string, enableNotifications, hideNotificationContent bool) (*ClipboardSync, error) {
@@ -222,6 +261,11 @@ func newClipboardSync(path string, enableNotifications, hideNotificationContent 
 		hideNotificationContent: hideNotificationContent,
 		io:                      io,
 		notifyCh:                make(chan notifyPayload, 1),
+		now:                     time.Now,
+		clipReadFail:            failureTracker{what: "Clipboard read"},
+		clipWriteFail:           failureTracker{what: "Clipboard write"},
+		fileReadFail:            failureTracker{what: "File read"},
+		fileWriteFail:           failureTracker{what: "File write"},
 	}
 
 	if enableNotifications {
@@ -232,8 +276,8 @@ func newClipboardSync(path string, enableNotifications, hideNotificationContent 
 	if clip, ok := c.safePaste(); ok {
 		c.initClip(clip)
 	}
-	if meta, exists := c.getFileMeta(); exists {
-		if content, readOK, skipReason := c.safeRead(); readOK {
+	if meta, err := c.getFileMeta(); err == nil {
+		if content, skipReason, err := c.safeRead(); err == nil {
 			c.lastFileMeta = meta
 			if skipReason == "" {
 				c.lastFileContent = content
@@ -300,29 +344,26 @@ func (c *ClipboardSync) showNotification(title, message string) {
 	}
 }
 
-func (c *ClipboardSync) getFileMeta() (fileMeta, bool) {
+func (c *ClipboardSync) getFileMeta() (fileMeta, error) {
 	info, err := os.Stat(c.filePath)
 	if err != nil {
-		return fileMeta{}, false
+		return fileMeta{}, err
 	}
-	return metaFromInfo(info), true
+	return metaFromInfo(info), nil
 }
 
 func (c *ClipboardSync) safePaste() (string, bool) {
 	for attempt := 0; attempt < ioRetries; attempt++ {
 		text, err := c.io.readClip()
 		if err == nil {
+			c.clipReadFail.ok(c.now())
 			return text, true
 		}
 		if attempt < ioRetries-1 {
 			time.Sleep(retryDelay)
 			continue
 		}
-		if strings.Contains(err.Error(), "completed successfully") {
-			slog.Debug("Clipboard locked by another app", "err", err)
-		} else {
-			slog.Debug("Clipboard access failed", "err", err)
-		}
+		c.clipReadFail.fail(c.now(), err)
 	}
 	return "", false
 }
@@ -343,26 +384,24 @@ func (c *ClipboardSync) safeCopy(content string) error {
 // safeRead reads at most maxContentBytes+1 raw bytes in a single open/read pass.
 // A non-empty skipReason means the file was read but cannot be synced
 // (too large or not valid UTF-8); its content is not returned.
-func (c *ClipboardSync) safeRead() (content string, ok bool, skipReason string) {
+func (c *ClipboardSync) safeRead() (content, skipReason string, err error) {
 	f, err := os.Open(c.filePath)
 	if err != nil {
-		slog.Debug("File read failed", "file", c.filePath, "err", err)
-		return "", false, ""
+		return "", "", err
 	}
 	defer f.Close()
 
 	data, err := io.ReadAll(io.LimitReader(f, maxContentBytes+1))
 	if err != nil {
-		slog.Debug("File read failed", "file", c.filePath, "err", err)
-		return "", false, ""
+		return "", "", err
 	}
 	if len(data) > maxContentBytes {
-		return "", true, "File content exceeds size limit, skipping clipboard copy"
+		return "", "File content exceeds size limit, skipping clipboard copy", nil
 	}
 	if !utf8.Valid(data) {
-		return "", true, "File is not valid UTF-8, skipping clipboard copy"
+		return "", "File is not valid UTF-8, skipping clipboard copy", nil
 	}
-	return string(data), true, ""
+	return string(data), "", nil
 }
 
 // atomicWrite writes exact bytes via a unique 0600 temp file + atomic rename
@@ -405,6 +444,25 @@ func (c *ClipboardSync) atomicWrite(content string) (fileMeta, error) {
 	return fileMeta{}, renameErr
 }
 
+// isConflictName reports whether name looks like a sync-tool conflict copy of fileName:
+//   - rclone/Syncthing style appends a suffix: "sync_clipboard.txt.conflict1"
+//   - OneDrive/Dropbox style inserts before the extension: "sync_clipboard-DESKTOP-ABC.txt"
+//
+// rclone's in-flight download files ("sync_clipboard.txt.2080f120.partial") are excluded.
+func isConflictName(fileName, name string) bool {
+	if name == fileName || strings.HasSuffix(name, ".partial") {
+		return false
+	}
+	if strings.HasPrefix(name, fileName) {
+		return true
+	}
+	stem, ext := fileName, ""
+	if i := strings.LastIndex(fileName, "."); i > 0 {
+		stem, ext = fileName[:i], fileName[i:]
+	}
+	return strings.HasPrefix(name, stem+"-") && strings.HasSuffix(name, ext)
+}
+
 func (c *ClipboardSync) checkConflicts() {
 	dirInfo, err := os.Stat(c.dir)
 	if err != nil || dirInfo.ModTime().Equal(c.lastDirMtime) {
@@ -420,7 +478,7 @@ func (c *ClipboardSync) checkConflicts() {
 	var conflicts []string
 	for _, entry := range entries {
 		name := entry.Name()
-		if name == c.fileName || !strings.HasPrefix(name, c.fileName) {
+		if !isConflictName(c.fileName, name) {
 			continue
 		}
 		if entry.Type().IsRegular() {
@@ -503,22 +561,26 @@ func (c *ClipboardSync) checkClipboard() State {
 }
 
 func (c *ClipboardSync) checkFile() State {
-	currentMeta, exists := c.getFileMeta()
-	if !exists {
-		slog.Debug("File vanished (syncing?), waiting", "file", c.filePath)
+	currentMeta, err := c.getFileMeta()
+	if err != nil {
+		// Briefly missing during cloud-sync swaps; reported only if it persists.
+		c.fileReadFail.fail(c.now(), err)
 		return Waiting
 	}
 
 	c.checkConflicts()
 
 	if !c.lastFileMeta.isZero() && currentMeta.equal(c.lastFileMeta) {
+		c.fileReadFail.ok(c.now())
 		return Waiting
 	}
 
-	content, readOK, skipReason := c.safeRead()
-	if !readOK {
+	content, skipReason, err := c.safeRead()
+	if err != nil {
+		c.fileReadFail.fail(c.now(), err)
 		return Waiting
 	}
+	c.fileReadFail.ok(c.now())
 	if skipReason != "" {
 		// Consume this file version: warn once, re-read only when metadata changes.
 		slog.Warn(skipReason, "file", c.filePath, "limit", maxContentBytes)
@@ -545,6 +607,23 @@ func (c *ClipboardSync) checkFile() State {
 	return Waiting
 }
 
+// unsyncedFileChange returns the file's content if it changed since the last sync and
+// would be lost by writing clip over it (both sides changed within one poll), else "".
+func (c *ClipboardSync) unsyncedFileChange(clip string) string {
+	if c.lastFileMeta.isZero() {
+		return ""
+	}
+	meta, err := c.getFileMeta()
+	if err != nil || meta.equal(c.lastFileMeta) {
+		return ""
+	}
+	content, skipReason, err := c.safeRead()
+	if err != nil || skipReason != "" || content == "" || content == c.lastFileContent || content == clip {
+		return ""
+	}
+	return content
+}
+
 func (c *ClipboardSync) writeClipToFile() State {
 	content := c.pendingClip
 	c.pendingClip = ""
@@ -552,11 +631,18 @@ func (c *ClipboardSync) writeClipToFile() State {
 		return Waiting
 	}
 
-	slog.Info("Clipboard -> File", "chars", utf8.RuneCountInString(content))
+	overwritten := c.unsyncedFileChange(content)
 	writtenMeta, err := c.atomicWrite(content)
 	if err != nil {
-		slog.Error("Write failed", "err", err)
+		// Caches stay untouched so the next poll retries.
+		c.fileWriteFail.fail(c.now(), err)
 		return Waiting
+	}
+	c.fileWriteFail.ok(c.now())
+	slog.Info("Clipboard -> File", "chars", utf8.RuneCountInString(content))
+	if overwritten != "" {
+		slog.Warn("File changed remotely in the same poll as the clipboard; clipboard won, remote content overwritten",
+			"lost_chars", utf8.RuneCountInString(overwritten))
 	}
 	c.lastClip = content
 	c.lastFileContent = content
@@ -574,17 +660,12 @@ func (c *ClipboardSync) copyFileToClip() State {
 	}
 
 	if err := c.safeCopy(content); err != nil {
-		// Caches stay untouched so the next poll retries; log loudly only once per file version.
-		if !meta.equal(c.lastCopyFailMeta) {
-			slog.Error("Copy failed, will keep retrying", "err", err)
-			c.lastCopyFailMeta = meta
-		} else {
-			slog.Debug("Copy failed again", "err", err)
-		}
+		// Caches stay untouched so the next poll retries.
+		c.clipWriteFail.fail(c.now(), err)
 		return Waiting
 	}
+	c.clipWriteFail.ok(c.now())
 	slog.Info("File -> Clipboard", "chars", utf8.RuneCountInString(content))
-	c.lastCopyFailMeta = fileMeta{}
 	c.lastClip = content
 	c.clipReady = true
 	c.lastFileContent = content

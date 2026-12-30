@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pyperclip
 
-__version__ = "0.6.1"
+__version__ = "0.6.2"
 
 MAX_CONTENT_BYTES = 5 * 1024 * 1024  # 5 MiB
 MIN_INTERVAL = 0.05
@@ -22,6 +22,11 @@ MAX_INTERVAL = 3600.0
 DEFAULT_INTERVAL = 0.5
 IO_RETRIES = 3
 RETRY_DELAY = 0.05
+# A failure must persist this long (seconds) before it is reported as an error, so
+# routine clipboard locks and cloud-sync file swaps stay at debug level.
+FAILURE_GRACE = 5.0
+
+FileMeta = tuple[int, int, int]  # (mtime_ns, size, inode)
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +94,52 @@ def _encode_clip(clip: str) -> tuple[bytes, bool]:
         return clip.encode("utf-8", "surrogatepass"), False
 
 
+def _is_conflict_name(file_name: str, name: str) -> bool:
+    """Return True if name looks like a sync-tool conflict copy of file_name.
+
+    - rclone/Syncthing style appends a suffix: "sync_clipboard.txt.conflict1"
+    - OneDrive/Dropbox style inserts before the extension: "sync_clipboard-DESKTOP-ABC.txt"
+
+    rclone's in-flight download files ("sync_clipboard.txt.2080f120.partial") are excluded.
+    """
+    if name == file_name or name.endswith(".partial"):
+        return False
+    if name.startswith(file_name):
+        return True
+    stem, ext = file_name, ""
+    if (i := file_name.rfind(".")) > 0:
+        stem, ext = file_name[:i], file_name[i:]
+    return name.startswith(stem + "-") and name.endswith(ext)
+
+
+class _FailureTracker:
+    """Turn a per-poll stream of failures into one error when a failure persists past
+    FAILURE_GRACE and one info message on recovery; transient blips stay at debug."""
+
+    def __init__(self, what: str) -> None:
+        self.what = what
+        self.since: float | None = None  # start of the current failure streak
+        self.reported = False
+
+    def fail(self, now: float, error: BaseException) -> None:
+        if self.since is None:
+            self.since = now
+        elapsed = now - self.since
+        if self.reported:
+            logger.debug("%s still failing: %s", self.what, error)
+        elif elapsed >= FAILURE_GRACE:
+            logger.error("%s failing for %.0fs: %s", self.what, elapsed, error)
+            self.reported = True
+        else:
+            logger.debug("%s failed: %s", self.what, error)
+
+    def ok(self, now: float) -> None:
+        if self.reported and self.since is not None:
+            logger.info("%s recovered after %.0fs.", self.what, now - self.since)
+        self.since = None
+        self.reported = False
+
+
 class ClipboardSync:
     """Bidirectional clipboard <-> file sync preserving exact UTF-8 content verbatim."""
 
@@ -101,6 +152,7 @@ class ClipboardSync:
         paste_fn: Callable[[], str | None] = pyperclip.paste,
         copy_fn: Callable[[str], None] = pyperclip.copy,
         notify_fn: Callable[..., None] | None = None,
+        now_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self.file_path = file_path.resolve()
         self.enable_notifications = enable_notifications
@@ -111,6 +163,13 @@ class ClipboardSync:
         self._paste_fn = paste_fn
         self._copy_fn = copy_fn
         self._notify_fn: Callable[..., None] | None = notify_fn
+        self._now = now_fn
+
+        # Persistent-failure reporting (one error per streak, one info on recovery).
+        self._clip_read_fail = _FailureTracker("Clipboard read")
+        self._clip_write_fail = _FailureTracker("Clipboard write")
+        self._file_read_fail = _FailureTracker("File read")
+        self._file_write_fail = _FailureTracker("File write")
 
         self._ensure_file_exists()
 
@@ -130,29 +189,28 @@ class ClipboardSync:
         self._clip_ready = False
         self._oversized_clip_hash: bytes | None = None
 
-        self.last_file_meta: tuple[int, int, int] | None = None
+        self.last_file_meta: FileMeta | None = None
         self.last_file_content = ""
 
         # Pending payloads waiting for the next state step.
         self._pending_clip = ""
         self._pending_file_content = ""
-        self._pending_meta: tuple[int, int, int] | None = None
+        self._pending_meta: FileMeta | None = None
 
         # Log/scan deduplication state.
         self._last_dir_mtime: float | None = None
         self._last_conflicts: tuple[str, ...] = ()
-        self._last_empty_meta: tuple[int, int, int] | None = None
-        self._last_copy_fail_meta: tuple[int, int, int] | None = None
+        self._last_empty_meta: FileMeta | None = None
 
         # Seed initial state without modifying either clipboard or file.
         clip, clip_ok = self._safe_paste()
         if clip_ok:
             self._init_clip(clip)
 
-        meta, exists = self._get_file_meta()
-        if exists:
-            content, read_ok, skip_reason = self._safe_read()
-            if read_ok:
+        meta, meta_error = self._get_file_meta()
+        if meta_error is None:
+            content, skip_reason, read_error = self._safe_read()
+            if read_error is None:
                 self.last_file_meta = meta
                 if skip_reason is None:
                     self.last_file_content = content
@@ -204,26 +262,25 @@ class ClipboardSync:
         except queue.Full:
             pass
 
-    def _get_file_meta(self) -> tuple[tuple[int, int, int] | None, bool]:
+    def _get_file_meta(self) -> tuple[FileMeta | None, OSError | None]:
         try:
             st = self.file_path.stat()
-            return (st.st_mtime_ns, st.st_size, st.st_ino), True
-        except OSError:
-            return None, False
+        except OSError as e:
+            return None, e
+        return (st.st_mtime_ns, st.st_size, st.st_ino), None
 
     def _safe_paste(self) -> tuple[str, bool]:
         for attempt in range(IO_RETRIES):
             try:
-                return (self._paste_fn() or ""), True
+                text = self._paste_fn() or ""
             except Exception as e:  # noqa: BLE001 — pyperclip backends raise varied OS errors
                 if attempt < IO_RETRIES - 1:
                     time.sleep(RETRY_DELAY)
                     continue
-                msg = str(e)
-                if "completed successfully" in msg:
-                    logger.debug("Clipboard locked by another app: %s", msg)
-                else:
-                    logger.debug("Clipboard access failed: %s", msg)
+                self._clip_read_fail.fail(self._now(), e)
+            else:
+                self._clip_read_fail.ok(self._now())
+                return text, True
         return "", False
 
     def _safe_copy(self, content: str) -> Exception | None:
@@ -239,8 +296,8 @@ class ClipboardSync:
                     time.sleep(RETRY_DELAY)
         return error
 
-    def _safe_read(self) -> tuple[str, bool, str | None]:
-        """Read up to MAX_CONTENT_BYTES+1 raw bytes; return (text, ok, skip_reason).
+    def _safe_read(self) -> tuple[str, str | None, OSError | None]:
+        """Read up to MAX_CONTENT_BYTES+1 raw bytes; return (text, skip_reason, error).
 
         A skip_reason means the file was read but cannot be synced (too large or
         not valid UTF-8); its content is not returned.
@@ -249,17 +306,16 @@ class ClipboardSync:
             with open(self.file_path, "rb") as f:
                 raw = f.read(MAX_CONTENT_BYTES + 1)
         except OSError as e:
-            logger.debug("File read failed for %s: %s", self.file_path, e)
-            return "", False, None
+            return "", None, e
 
         if len(raw) > MAX_CONTENT_BYTES:
-            return "", True, f"exceeds {MAX_CONTENT_BYTES}-byte limit"
+            return "", f"exceeds {MAX_CONTENT_BYTES}-byte limit", None
         try:
-            return raw.decode("utf-8"), True, None
+            return raw.decode("utf-8"), None, None
         except UnicodeDecodeError:
-            return "", True, "is not valid UTF-8"
+            return "", "is not valid UTF-8", None
 
-    def _atomic_write(self, content: str) -> tuple[int, int, int]:
+    def _atomic_write(self, content: str) -> FileMeta:
         """Write exact UTF-8 bytes via a unique 0600 temp file + atomic rename."""
         data = content.encode("utf-8")
         fd, tmp_name = tempfile.mkstemp(
@@ -310,8 +366,7 @@ class ClipboardSync:
                 sorted(
                     entry.name
                     for entry in os.scandir(self._dir)
-                    if entry.name != self._file_name
-                    and entry.name.startswith(self._file_name)
+                    if _is_conflict_name(self._file_name, entry.name)
                     and entry.is_file()
                 )
             )
@@ -387,19 +442,23 @@ class ClipboardSync:
         return State.WRITING_CLIP_TO_FILE
 
     def _check_file(self) -> State:
-        current_meta, exists = self._get_file_meta()
-        if not exists or current_meta is None:
-            logger.debug("File %s vanished (syncing?), waiting...", self.file_path)
+        current_meta, meta_error = self._get_file_meta()
+        if meta_error is not None:
+            # Briefly missing during cloud-sync swaps; reported only if it persists.
+            self._file_read_fail.fail(self._now(), meta_error)
             return State.WAITING
 
         self._check_conflicts()
 
         if current_meta == self.last_file_meta:
+            self._file_read_fail.ok(self._now())
             return State.WAITING
 
-        content, read_ok, skip_reason = self._safe_read()
-        if not read_ok:
+        content, skip_reason, read_error = self._safe_read()
+        if read_error is not None:
+            self._file_read_fail.fail(self._now(), read_error)
             return State.WAITING
+        self._file_read_fail.ok(self._now())
 
         if skip_reason is not None:
             # Consume this file version: warn once, re-read only when metadata changes.
@@ -430,20 +489,47 @@ class ClipboardSync:
         )
         return State.WAITING
 
+    def _unsynced_file_change(self, clip: str) -> str:
+        """Return the file's content if it changed since the last sync and would be
+        lost by writing clip over it (both sides changed within one poll), else ""."""
+        if self.last_file_meta is None:
+            return ""
+        meta, meta_error = self._get_file_meta()
+        if meta_error is not None or meta == self.last_file_meta:
+            return ""
+        content, skip_reason, read_error = self._safe_read()
+        if (
+            read_error is not None
+            or skip_reason is not None
+            or content in ("", self.last_file_content, clip)
+        ):
+            return ""
+        return content
+
     def _write_clip_to_file(self) -> State:
         content = self._pending_clip
         self._pending_clip = ""
         if not content:
             return State.WAITING
 
-        logger.info("Clipboard -> File (%d chars)", len(content))
+        overwritten = self._unsynced_file_change(content)
         try:
             written_meta = self._atomic_write(content)
-            self.last_clip = content
-            self.last_file_content = content
-            self.last_file_meta = written_meta
         except OSError as e:
-            logger.error("Write failed: %s", e)
+            # Caches stay untouched so the next poll retries.
+            self._file_write_fail.fail(self._now(), e)
+            return State.WAITING
+        self._file_write_fail.ok(self._now())
+        logger.info("Clipboard -> File (%d chars)", len(content))
+        if overwritten:
+            logger.warning(
+                "File changed remotely in the same poll as the clipboard; clipboard "
+                "won, remote content (%d chars) overwritten.",
+                len(overwritten),
+            )
+        self.last_clip = content
+        self.last_file_content = content
+        self.last_file_meta = written_meta
         return State.WAITING
 
     def _copy_file_to_clip(self) -> State:
@@ -456,16 +542,12 @@ class ClipboardSync:
 
         error = self._safe_copy(content)
         if error is not None:
-            # Caches stay untouched so the next poll retries; log loudly once per file version.
-            if meta != self._last_copy_fail_meta:
-                logger.error("Copy failed, will keep retrying: %s", error)
-                self._last_copy_fail_meta = meta
-            else:
-                logger.debug("Copy failed again: %s", error)
+            # Caches stay untouched so the next poll retries.
+            self._clip_write_fail.fail(self._now(), error)
             return State.WAITING
+        self._clip_write_fail.ok(self._now())
 
         logger.info("File -> Clipboard (%d chars)", len(content))
-        self._last_copy_fail_meta = None
         self.last_clip = content
         self._clip_ready = True
         self.last_file_content = content

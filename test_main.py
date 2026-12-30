@@ -42,15 +42,33 @@ class FakeClipboard:
         self.text = text
 
 
+class FakeClock:
+    def __init__(self) -> None:
+        self.t = 1000.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
 class TestAutoClip(unittest.TestCase):
     @staticmethod
-    def _make(sync_file: Path, clip: FakeClipboard) -> autoclip.ClipboardSync:
+    def _make(
+        sync_file: Path, clip: FakeClipboard, clock: FakeClock | None = None
+    ) -> autoclip.ClipboardSync:
         return autoclip.ClipboardSync(
             sync_file,
             enable_notifications=False,
             paste_fn=clip.paste,
             copy_fn=clip.copy,
+            now_fn=clock or FakeClock(),
         )
+
+    @staticmethod
+    def _poll(s: autoclip.ClipboardSync) -> None:
+        """Run one full poll: WAITING plus the follow-up write/copy step, if any."""
+        state = s.transition(autoclip.State.WAITING)
+        if state != autoclip.State.WAITING:
+            s.transition(state)
 
     @staticmethod
     def _bump_mtime(path: Path, seconds: float = 2.0) -> tuple[int, int, int]:
@@ -112,21 +130,21 @@ class TestAutoClip(unittest.TestCase):
             s = self._make(sync_file, clip)
 
             sync_file.write_bytes(b"  from-remote\r\nline2  ")
-            meta = self._bump_mtime(sync_file)
+            self._bump_mtime(sync_file)
 
             clip.write_error = RuntimeError("clipboard locked")
             state = s.transition(autoclip.State.WAITING)
             self.assertEqual(state, autoclip.State.COPYING_FILE_TO_CLIP)
             state = s.transition(state)
             self.assertEqual(state, autoclip.State.WAITING)
-            self.assertEqual(s._last_copy_fail_meta, meta)  # log dedup
+            self.assertIsNotNone(s._clip_write_fail.since)  # failure streak started
 
             clip.write_error = None
             state = s.transition(autoclip.State.WAITING)
             self.assertEqual(state, autoclip.State.COPYING_FILE_TO_CLIP)
             s.transition(state)
             self.assertEqual(clip.text, "  from-remote\r\nline2  ")
-            self.assertIsNone(s._last_copy_fail_meta)
+            self.assertIsNone(s._clip_write_fail.since)  # recovery clears it
 
     def test_empty_clipboard_does_not_wipe_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -180,6 +198,38 @@ class TestAutoClip(unittest.TestCase):
             s = self._make(sync_file, clip)
             s._check_conflicts()
             self.assertEqual(s._last_conflicts, ("clip[0].txt.conflict1",))
+
+    def test_conflict_name_patterns(self) -> None:
+        f = "sync_clipboard.txt"
+        for name in (
+            "sync_clipboard.txt.conflict1",  # rclone
+            "sync_clipboard-DESKTOP-ABC.txt",  # OneDrive
+            "sync_clipboard-DESKTOP-ABC-2.txt",  # OneDrive, repeated
+        ):
+            self.assertTrue(autoclip._is_conflict_name(f, name), name)
+        for name in (
+            f,
+            ".sync_clipboard.txt.abc123.tmp",  # our own atomic-write temp file
+            "sync_clipboard_old.txt",
+            "sync_clipboard-DESKTOP-ABC.md",
+            "other.txt",
+            "sync_clipboard.txt.2080f120.partial",  # rclone download in flight
+        ):
+            self.assertFalse(autoclip._is_conflict_name(f, name), name)
+        # Extensionless and dotfile names keep the whole name as the stem.
+        self.assertTrue(autoclip._is_conflict_name("clip", "clip-PC"))
+        self.assertTrue(autoclip._is_conflict_name(".clip", ".clip-PC"))
+        self.assertFalse(autoclip._is_conflict_name(".clip", "-PC"))
+
+    def test_onedrive_conflict_file_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sync_file = Path(tmp) / "sync_clipboard.txt"
+            sync_file.write_bytes(b"ok")
+            (Path(tmp) / "sync_clipboard-DESKTOP-ABC.txt").write_bytes(b"dup")
+
+            s = self._make(sync_file, FakeClipboard("ok"))
+            s._check_conflicts()
+            self.assertEqual(s._last_conflicts, ("sync_clipboard-DESKTOP-ABC.txt",))
 
     def test_lone_surrogate_clipboard_skipped_without_crash(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -261,3 +311,115 @@ class TestAutoClip(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestFailureReporting(unittest.TestCase):
+    """Persistent failures are reported once as errors; transient blips stay quiet."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        self.sync_file = self.dir / "sync_clipboard.txt"
+        self.clock = FakeClock()
+
+    def _make(self, clip: FakeClipboard) -> autoclip.ClipboardSync:
+        return TestAutoClip._make(self.sync_file, clip, self.clock)
+
+    def _poll_for(self, s: autoclip.ClipboardSync, seconds: float) -> None:
+        for _ in range(int(seconds / 0.5)):
+            TestAutoClip._poll(s)
+            self.clock.t += 0.5
+
+    @staticmethod
+    def _count(logs: list[str], substr: str) -> int:
+        return sum(substr in line for line in logs)
+
+    def test_tracker_reports_once_after_grace_and_recovery(self) -> None:
+        f = autoclip._FailureTracker("Thing")
+        boom = RuntimeError("boom")
+        with self.assertLogs(autoclip.logger, "DEBUG") as cm:
+            f.fail(1000.0, boom)
+            f.fail(1000.0 + autoclip.FAILURE_GRACE - 1, boom)
+            self.assertEqual(self._count(cm.output, "ERROR"), 0)
+            f.fail(1000.0 + autoclip.FAILURE_GRACE, boom)
+            f.fail(1100.0, boom)
+            self.assertEqual(self._count(cm.output, "ERROR:main:Thing failing"), 1)
+            f.ok(1100.0)
+            f.ok(1100.0)
+            self.assertEqual(self._count(cm.output, "Thing recovered"), 1)
+            # A short blip after recovery stays at debug.
+            f.fail(1200.0, boom)
+            f.ok(1200.0)
+        self.assertEqual(self._count(cm.output, "ERROR"), 1)
+        self.assertEqual(self._count(cm.output, "recovered"), 1)
+
+    def test_persistent_clipboard_read_failure_reported(self) -> None:
+        self.sync_file.write_bytes(b"x")
+        clip = FakeClipboard()
+        clip.read_error = RuntimeError("no clipboard utilities available")
+        s = self._make(clip)
+        with self.assertLogs(autoclip.logger, "DEBUG") as cm:
+            self._poll_for(s, 6)
+        errors = [m for m in cm.output if m.startswith("ERROR")]
+        self.assertEqual(len(errors), 1, cm.output)
+        self.assertIn("Clipboard read failing", errors[0])
+        self.assertIn("no clipboard utilities available", errors[0])
+
+    def test_missing_file_reported_after_grace(self) -> None:
+        self.sync_file.write_bytes(b"x")
+        s = self._make(FakeClipboard("x"))
+        self.sync_file.unlink()
+        with self.assertLogs(autoclip.logger, "DEBUG") as cm:
+            TestAutoClip._poll(s)
+            self.assertEqual(self._count(cm.output, "ERROR"), 0)  # brief swap: quiet
+            self.clock.t += autoclip.FAILURE_GRACE
+            TestAutoClip._poll(s)
+            self.assertEqual(self._count(cm.output, "ERROR:main:File read failing"), 1)
+            self.sync_file.write_bytes(b"x")
+            TestAutoClip._poll(s)
+        self.assertEqual(self._count(cm.output, "File read recovered"), 1)
+
+    @unittest.skipIf(os.name != "posix" or os.geteuid() == 0, "needs POSIX non-root")
+    def test_persistent_write_failure_logged_once_and_retried(self) -> None:
+        self.sync_file.write_bytes(b"old")
+        clip = FakeClipboard("old")
+        s = self._make(clip)
+        self.dir.chmod(0o500)  # temp file creation fails
+        self.addCleanup(self.dir.chmod, 0o700)
+
+        clip.text = "new"
+        with self.assertLogs(autoclip.logger, "DEBUG") as cm:
+            self._poll_for(s, 10)
+            self.assertEqual(self._count(cm.output, "ERROR"), 1, cm.output)
+            self.assertEqual(self._count(cm.output, "Clipboard -> File"), 0)
+            self.dir.chmod(0o700)
+            TestAutoClip._poll(s)
+        self.assertEqual(self.sync_file.read_bytes(), b"new")
+        self.assertEqual(self._count(cm.output, "File write recovered"), 1)
+
+    def test_simultaneous_change_warns_about_overwrite(self) -> None:
+        self.sync_file.write_bytes(b"base")
+        clip = FakeClipboard("base")
+        s = self._make(clip)
+        # Remote edit and local copy land in the same poll.
+        self.sync_file.write_bytes(b"remote edit")
+        TestAutoClip._bump_mtime(self.sync_file)
+        clip.text = "local copy"
+        with self.assertLogs(autoclip.logger, "DEBUG") as cm:
+            state = s.transition(autoclip.State.WAITING)
+            self.assertEqual(state, autoclip.State.WRITING_CLIP_TO_FILE)
+            s.transition(state)
+        self.assertEqual(
+            self._count(cm.output, "remote content (11 chars) overwritten"), 1
+        )
+
+    def test_metadata_only_change_does_not_warn_about_overwrite(self) -> None:
+        self.sync_file.write_bytes(b"base")
+        clip = FakeClipboard("base")
+        s = self._make(clip)
+        TestAutoClip._bump_mtime(self.sync_file)  # sync client touched mtime only
+        clip.text = "local copy"
+        with self.assertLogs(autoclip.logger, "DEBUG") as cm:
+            TestAutoClip._poll(s)
+        self.assertEqual(self._count(cm.output, "overwritten"), 0)
