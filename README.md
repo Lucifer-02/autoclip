@@ -44,5 +44,5 @@ DRIVE=myremote bash bisync.sh      # Linux / macOS / Windows Git Bash
 ```bash
 cd go/clipsync && go vet ./... && go test -v ./...
 .venv/bin/python -m unittest test_main.py -v
-ruff check . && ruff format --check . && pyrefly check
+ruff check . && ruff format --check . && ty check
 ```
