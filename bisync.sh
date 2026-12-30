@@ -7,7 +7,7 @@ LOCAL_PATH="${LOCAL_PATH%/}/"
 DRIVE="${DRIVE:-vcb}"
 RCLONE="${RCLONE:-rclone}"
 INCLUDE_PATTERN="/sync_clipboard.txt"
-POLL_INTERVAL="${POLL_INTERVAL:-0.4}"
+POLL_INTERVAL="${POLL_INTERVAL:-1.0}"
 RETRY_INTERVAL="${RETRY_INTERVAL:-5}"
 # After this many consecutive failures, fall back to a full --resync.
 MAX_FAILURES="${MAX_FAILURES:-5}"
